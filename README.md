@@ -1,19 +1,15 @@
 # Macro Recorder
 
-A lightweight keyboard and mouse macro recorder and player for Windows, built with Python and Tkinter.
+A lightweight keyboard and mouse macro recorder for Windows, built with Python and Tkinter. The interface is in Spanish.
 
 ## Features
 
-- Record keyboard and mouse actions.
-- Replay recorded macros with accurate event timing.
-- Configure a specific number of playback repetitions.
-- Run macros in an infinite loop.
-- Edit recorded events, including timing, coordinates, buttons, and keys.
-- Duplicate and delete recorded events.
-- Save and load macros using JSON files.
-- Emergency stop using a global keyboard shortcut.
-- Support for multiple monitors and different display scaling settings.
-- Minimize the main application window before playback.
+- Record and replay keyboard, mouse and scroll actions.
+- Set the number of repetitions or loop forever.
+- Playback speed from 0.5x to 4x.
+- Edit macros with the built-in editor.
+- Multiple monitor and display scaling support.
+- Window minimizes during playback.
 
 ## Requirements
 
@@ -23,48 +19,29 @@ A lightweight keyboard and mouse macro recorder and player for Windows, built wi
 
 ## Installation
 
-Clone the repository:
-
 ```bash
 git clone https://github.com/Hydryzen/macro-recorder.git
 cd macro-recorder
-```
-
-Install the required dependency:
-
-```bash
 pip install pynput
 ```
 
 ## Usage
 
-Run the application:
-
 ```bash
 python main.py
 ```
-
-### Keyboard shortcuts
 
 | Shortcut | Action |
 |---|---|
 | `F1` | Start recording |
 | `F2` | Stop recording |
-| `Ctrl + Alt + Esc` | Emergency stop playback |
+| `Ctrl + Alt + Esc` | Stop playback |
 
-### Playback options
+Macros are saved as JSON files in the current working directory.
 
-- **Specified repetitions:** Set how many times a macro should be executed.
-- **Infinite loop:** Repeat the macro continuously until the emergency stop shortcut is pressed.
+## Macro editor
 
-### Macro editor
-
-The built-in editor allows you to:
-
-- Modify individual events.
-- Adjust event timing.
-- Change mouse coordinates and keyboard inputs.
-- Duplicate or delete events.
-- Save changes or create a separate JSON file.
-
-Recorded macros are saved as JSON files in the current working directory.
+- Add, edit, delete and undo deletion of events.
+- Filter by movements, clicks or keys.
+- Capture new coordinates with a click.
+- Save changes or save as a new file.
