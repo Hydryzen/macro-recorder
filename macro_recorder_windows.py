@@ -1,33 +1,41 @@
+"""Grabador/reproductor de macros para Windows.
+Requiere: pip install pynput
+La reproducción usa SendInput (Win32), no PyAutoGUI.
+"""
+
 import ctypes
 import json
+import math
 import threading
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from datetime import datetime
 from pathlib import Path
+from queue import Queue, Empty
+
 from pynput import keyboard, mouse
 
+
 # ---------- Windows SendInput ----------
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
-ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(
-    ctypes.c_void_p) == 8 else ctypes.c_ulong
+ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
 
 
-# Mantiene coherentes las coordenadas de pynput, Tkinter y Win32
-# en pantallas con escalado DPI (125 %, 150 %, etc.).
 def enable_dpi_awareness():
     try:
-        user32.SetProcessDpiAwarenessContext(
-            ctypes.c_void_p(-4))  # Per-monitor V2
+        user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
         return
     except (AttributeError, OSError):
         pass
+
     try:
         ctypes.WinDLL("shcore").SetProcessDpiAwareness(2)
         return
     except (AttributeError, OSError):
         pass
+
     try:
         user32.SetProcessDPIAware()
     except (AttributeError, OSError):
@@ -39,6 +47,8 @@ enable_dpi_awareness()
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
+
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_VIRTUALDESK = 0x4000
 MOUSEEVENTF_ABSOLUTE = 0x8000
@@ -53,51 +63,91 @@ MOUSEEVENTF_HWHEEL = 0x1000
 
 
 class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
-                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
-                ("time", ctypes.c_ulong), ("dwExtraInfo", ULONG_PTR)]
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_ulong),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR)
+    ]
 
 
 class KEYBDINPUT(ctypes.Structure):
-    _fields_ = [("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort),
-                ("dwFlags", ctypes.c_ulong), ("time", ctypes.c_ulong),
-                ("dwExtraInfo", ULONG_PTR)]
+    _fields_ = [
+        ("wVk", ctypes.c_ushort),
+        ("wScan", ctypes.c_ushort),
+        ("dwFlags", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("dwExtraInfo", ULONG_PTR)
+    ]
 
 
 class INPUT_UNION(ctypes.Union):
-    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]
+    _fields_ = [
+        ("mi", MOUSEINPUT),
+        ("ki", KEYBDINPUT)
+    ]
 
 
 class INPUT(ctypes.Structure):
     _anonymous_ = ("u",)
-    _fields_ = [("type", ctypes.c_ulong), ("u", INPUT_UNION)]
+    _fields_ = [
+        ("type", ctypes.c_ulong),
+        ("u", INPUT_UNION)
+    ]
 
 
 def send(inp):
     item = INPUT()
     item.type = inp[0]
+
     if inp[0] == INPUT_MOUSE:
         item.mi = inp[1]
     else:
         item.ki = inp[1]
+
     if user32.SendInput(1, ctypes.byref(item), ctypes.sizeof(INPUT)) != 1:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-# Nombres de teclas especiales usados por pynput -> Virtual-Key de Windows.
+# ---------- Teclas ----------
+
 VK = {
-    "Key.backspace": 0x08, "Key.tab": 0x09, "Key.enter": 0x0D,
-    "Key.shift": 0x10, "Key.shift_l": 0x10, "Key.shift_r": 0x10,
-    "Key.ctrl": 0x11, "Key.ctrl_l": 0x11, "Key.ctrl_r": 0x11,
-    "Key.alt": 0x12, "Key.alt_l": 0x12, "Key.alt_r": 0x12,
-    "Key.alt_gr": 0xA5, "Key.pause": 0x13, "Key.caps_lock": 0x14,
-    "Key.esc": 0x1B, "Key.space": 0x20, "Key.page_up": 0x21,
-    "Key.page_down": 0x22, "Key.end": 0x23, "Key.home": 0x24,
-    "Key.left": 0x25, "Key.up": 0x26, "Key.right": 0x27,
-    "Key.down": 0x28, "Key.insert": 0x2D, "Key.delete": 0x2E,
-    "Key.cmd": 0x5B, "Key.cmd_r": 0x5C, "Key.print_screen": 0x2C,
-    "Key.num_lock": 0x90, "Key.scroll_lock": 0x91,
+    "Key.backspace": 0x08,
+    "Key.tab": 0x09,
+    "Key.enter": 0x0D,
+    "Key.shift": 0x10,
+    "Key.shift_l": 0x10,
+    "Key.shift_r": 0x10,
+    "Key.ctrl": 0x11,
+    "Key.ctrl_l": 0x11,
+    "Key.ctrl_r": 0x11,
+    "Key.alt": 0x12,
+    "Key.alt_l": 0x12,
+    "Key.alt_r": 0x12,
+    "Key.alt_gr": 0xA5,
+    "Key.pause": 0x13,
+    "Key.caps_lock": 0x14,
+    "Key.esc": 0x1B,
+    "Key.space": 0x20,
+    "Key.page_up": 0x21,
+    "Key.page_down": 0x22,
+    "Key.end": 0x23,
+    "Key.home": 0x24,
+    "Key.left": 0x25,
+    "Key.up": 0x26,
+    "Key.right": 0x27,
+    "Key.down": 0x28,
+    "Key.insert": 0x2D,
+    "Key.delete": 0x2E,
+    "Key.cmd": 0x5B,
+    "Key.cmd_r": 0x5C,
+    "Key.print_screen": 0x2C,
+    "Key.num_lock": 0x90,
+    "Key.scroll_lock": 0x91,
 }
+
 for n in range(1, 13):
     VK[f"Key.f{n}"] = 0x6F + n
 
@@ -105,33 +155,40 @@ for n in range(1, 13):
 def key_vk(name):
     if name.startswith("vk:"):
         return int(name[3:]), False
+
     if name in VK:
         return VK[name], False
+
     if len(name) == 1:
         value = user32.VkKeyScanW(ord(name))
+
         if value == -1:
             raise ValueError(f"Tecla no compatible: {name!r}")
-        # VkKeyScanW codifica Shift/Ctrl/Alt en el byte alto.
+
         return value & 0xFF, bool((value >> 8) & 1)
+
     raise ValueError(f"Tecla no reconocida: {name}")
 
 
 def key_event(name, down):
     vk, needs_shift = key_vk(name)
 
-    if needs_shift:
-        key_event("Key.shift", down)
+    if needs_shift and down:
+        send((INPUT_KEYBOARD, KEYBDINPUT(0x10, 0, 0, 0, 0)))
 
     flags = 0 if down else KEYEVENTF_KEYUP
     send((INPUT_KEYBOARD, KEYBDINPUT(vk, 0, flags, 0, 0)))
+
+    if needs_shift and not down:
+        send((INPUT_KEYBOARD, KEYBDINPUT(0x10, 0, KEYEVENTF_KEYUP, 0, 0)))
 
 
 def mouse_event(flags, x=0, y=0, data=0):
     send((INPUT_MOUSE, MOUSEINPUT(x, y, data, flags, 0, 0)))
 
 
-# Métricas del escritorio virtual: contemplan monitores secundarios
-# y coordenadas negativas cuando están a la izquierda o encima del principal.
+# ---------- Coordenadas de pantalla ----------
+
 SM_XVIRTUALSCREEN = 76
 SM_YVIRTUALSCREEN = 77
 SM_CXVIRTUALSCREEN = 78
@@ -145,25 +202,33 @@ def screen_point(x, y):
     height = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN)
 
     if width <= 1 or height <= 1:
-        raise RuntimeError(
-            "No se pudieron obtener las dimensiones de pantalla.")
+        raise RuntimeError("No se pudieron obtener las dimensiones de pantalla.")
 
     nx = round((x - left) * 65535 / (width - 1))
     ny = round((y - top) * 65535 / (height - 1))
+
     return max(0, min(65535, nx)), max(0, min(65535, ny))
 
 
 def move_to_recorded_position(x, y):
     nx, ny = screen_point(x, y)
+
     mouse_event(
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        nx, ny
+        nx,
+        ny
     )
 
 
+# =========================================================
+# GRABADOR Y REPRODUCTOR
+# =========================================================
+
 class MacroRecorder:
-    def __init__(self, status):
+
+    def __init__(self, status, on_finish=None):
         self.status = status
+        self.on_finish = on_finish
         self.events = []
         self.recording = False
         self.playing = False
@@ -172,11 +237,13 @@ class MacroRecorder:
         self.mouse_listener = None
         self.key_listener = None
         self.last_move = None
-        self.last_saved_path = None
         self.held_keys = set()
         self.held_buttons = set()
+        # Evita que la parada y la reproducción toquen las teclas a la vez.
+        self.lock = threading.Lock()
         self.failsafe_listener = keyboard.GlobalHotKeys(
-            {'<ctrl>+<alt>+<esc>': self.on_failsafe_hotkey})
+            {"<ctrl>+<alt>+<esc>": self.on_failsafe_hotkey}
+        )
         self.failsafe_listener.start()
 
     def add(self, event):
@@ -187,41 +254,65 @@ class MacroRecorder:
     def start_recording(self):
         if self.recording or self.playing:
             return
+
         self.events = []
         self.started = time.perf_counter_ns()
         self.last_move = None
         self.recording = True
+
         self.mouse_listener = mouse.Listener(
-            on_move=self.on_move, on_click=self.on_click, on_scroll=self.on_scroll)
+            on_move=self.on_move,
+            on_click=self.on_click,
+            on_scroll=self.on_scroll
+        )
+
         self.key_listener = keyboard.Listener(
             on_press=lambda k: self.on_key(k, True),
-            on_release=lambda k: self.on_key(k, False))
+            on_release=lambda k: self.on_key(k, False)
+        )
+
         self.mouse_listener.start()
         self.key_listener.start()
+
         self.status("Grabando...")
 
     def on_move(self, x, y):
-        # Descarta únicamente coordenadas repetidas; no impone un umbral de
-        # píxeles.
         point = (int(x), int(y))
+
         if point != self.last_move:
             self.last_move = point
-            self.add({"type": "move", "x": point[0], "y": point[1]})
+            self.add({
+                "type": "move",
+                "x": point[0],
+                "y": point[1]
+            })
 
     def on_click(self, x, y, button, pressed):
-        self.add({"type": "click", "x": int(x), "y": int(y),
-                  "button": str(button).split(".")[-1], "pressed": pressed})
+        self.add({
+            "type": "click",
+            "x": int(x),
+            "y": int(y),
+            "button": str(button).split(".")[-1],
+            "pressed": pressed
+        })
 
     def on_scroll(self, x, y, dx, dy):
-        self.add({"type": "scroll", "x": int(x), "y": int(y),
-                  "dx": int(dx), "dy": int(dy)})
+        self.add({
+            "type": "scroll",
+            "x": int(x),
+            "y": int(y),
+            "dx": int(dx),
+            "dy": int(dy)
+        })
 
     def on_key(self, key, down):
+        # F1 y F2 controlan la grabación: no se guardan en la macro.
         if key == keyboard.Key.f1:
             return
 
-        if down and key == keyboard.Key.f2:
-            self.stop_recording()
+        if key == keyboard.Key.f2:
+            if down:
+                self.stop_recording()
             return
 
         if isinstance(key, keyboard.KeyCode) and key.vk is not None:
@@ -229,7 +320,10 @@ class MacroRecorder:
         else:
             name = str(key)
 
-        self.add({"type": "key_down" if down else "key_up", "key": name})
+        self.add({
+            "type": "key_down" if down else "key_up",
+            "key": name
+        })
 
     def stop_recording(self):
         if not self.recording:
@@ -243,596 +337,1192 @@ class MacroRecorder:
 
         if self.events:
             name = f"macro_{datetime.now():%Y%m%d_%H%M%S}.json"
-            path = Path(name).resolve()
 
-            path.write_text(
+            Path(name).write_text(
                 json.dumps(self.events, indent=2, ensure_ascii=False),
                 encoding="utf-8"
             )
 
-            self.last_saved_path = str(path)
-            self.status(
-                f"Guardada: {path.name} ({len(self.events)} eventos)"
-            )
+            self.status(f"Guardada: {name} ({len(self.events)} eventos)")
         else:
             self.status("No se registraron eventos")
 
-    def play(self, filename, repetitions=1):
+    def play(self, filename, repetitions=1, speed=1.0):
+        """Inicia la reproducción. repetitions=0 significa bucle infinito."""
         if self.recording or self.playing:
-            return
+            return False
 
         try:
-            events = json.loads(Path(filename).read_text(encoding="utf-8"))
+            events = json.loads(
+                Path(filename).read_text(encoding="utf-8")
+            )
         except Exception as exc:
-            self.status(f"Error al leer macro: {exc}")
-            return
+            messagebox.showerror("Error", str(exc))
+            return False
 
         if not events:
-            self.status("La macro está vacía")
-            return
+            self.status("Macro vacía")
+            return False
 
-        self.playing = True
+        if not math.isfinite(speed) or speed <= 0:
+            self.status("La velocidad debe ser un número positivo")
+            return False
+
         self.stop.clear()
+        self.playing = True
 
         if repetitions == 0:
             self.status("Reproduciendo en bucle infinito...")
         else:
             self.status(f"Reproduciendo... (0/{repetitions})")
 
-        def worker():
-            try:
-                iteration = 0
+        threading.Thread(
+            target=self.play_worker,
+            args=(events, repetitions, speed),
+            daemon=True
+        ).start()
 
-                while repetitions == 0 or iteration < repetitions:
-                    start = time.perf_counter()
+        return True
 
-                    for event in events:
-                        if self.stop.is_set():
-                            break
+    def play_worker(self, events, repetitions, speed):
+        error = None
 
-                        target = float(event.get("time", 0))
+        try:
+            iteration = 0
 
-                        while True:
-                            if self.stop.is_set():
-                                break
+            while not self.stop.is_set() and (
+                repetitions == 0 or iteration < repetitions
+            ):
+                start = time.perf_counter()
 
-                            remaining = target - (time.perf_counter() - start)
-
-                            if remaining <= 0:
-                                break
-
-                            self.stop.wait(min(remaining, 0.01))
-
-                        if self.stop.is_set():
-                            break
-
-                        kind = event.get("type")
-
-                        if kind == "move":
-                            last_x, last_y = event["x"], event["y"]
-                            move_to_recorded_position(last_x, last_y)
-
-                        elif kind == "click":
-                            last_x, last_y = event["x"], event["y"]
-                            move_to_recorded_position(last_x, last_y)
-
-                            button = event.get("button", "left")
-                            pressed = event.get("pressed", True)
-
-                            if button == "left":
-                                flag = MOUSEEVENTF_LEFTDOWN if pressed else MOUSEEVENTF_LEFTUP
-                            elif button == "right":
-                                flag = MOUSEEVENTF_RIGHTDOWN if pressed else MOUSEEVENTF_RIGHTUP
-                            else:
-                                flag = MOUSEEVENTF_MIDDLEDOWN if pressed else MOUSEEVENTF_MIDDLEUP
-
-                            mouse_event(flag)
-
-                            if pressed:
-                                up_flag = {
-                                    "left": MOUSEEVENTF_LEFTUP,
-                                    "right": MOUSEEVENTF_RIGHTUP,
-                                    "middle": MOUSEEVENTF_MIDDLEUP
-                                }[button]
-
-                                self.held_buttons.add((button, up_flag))
-                            else:
-                                self.held_buttons.discard((
-                                    button,
-                                    {
-                                        "left": MOUSEEVENTF_LEFTUP,
-                                        "right": MOUSEEVENTF_RIGHTUP,
-                                        "middle": MOUSEEVENTF_MIDDLEUP
-                                    }[button]
-                                ))
-
-                        elif kind == "scroll":
-                            last_x, last_y = event["x"], event["y"]
-                            move_to_recorded_position(last_x, last_y)
-
-                            dy = int(event.get("dy", 0))
-                            dx = int(event.get("dx", 0))
-
-                            if dy:
-                                mouse_event(MOUSEEVENTF_WHEEL, data=dy * 120)
-
-                            if dx:
-                                mouse_event(MOUSEEVENTF_HWHEEL, data=dx * 120)
-
-                        elif kind == "key_down":
-                            key = event["key"]
-                            key_event(key, True)
-                            self.held_keys.add(key)
-
-                        elif kind == "key_up":
-                            key = event["key"]
-                            key_event(key, False)
-                            self.held_keys.discard(key)
-
+                for e in events:
                     if self.stop.is_set():
                         break
 
-                    iteration += 1
+                    target = start + float(e.get("time", 0)) / speed
 
-                    if repetitions != 0:
-                        self.status(
-                            f"Reproduciendo... ({iteration}/{repetitions})"
-                        )
+                    while not self.stop.is_set():
+                        remaining = target - time.perf_counter()
 
-            except Exception as exc:
-                self.status(f"Error en reproducción: {exc}")
+                        if remaining <= 0:
+                            break
 
-            finally:
-                self.playing = False
+                        if remaining > 0.003:
+                            self.stop.wait(remaining - 0.001)
 
-                if not self.stop.is_set():
-                    self.status("Reproducción finalizada")
+                    with self.lock:
+                        if self.stop.is_set():
+                            break
 
-        threading.Thread(target=worker, daemon=True).start()
+                        self.execute(e, self.held_keys, self.held_buttons)
+
+                if self.stop.is_set():
+                    break
+
+                iteration += 1
+
+                if repetitions != 0:
+                    self.status(
+                        f"Reproduciendo... ({iteration}/{repetitions})"
+                    )
+
+        except Exception as exc:
+            error = exc
+
+        finally:
+            self.release_all()
+            self.playing = False
+
+            if error:
+                self.status(f"Error: {error}")
+            elif self.stop.is_set():
+                self.status("Reproducción detenida")
+            else:
+                self.status("Reproducción terminada")
+
+            if self.on_finish:
+                self.on_finish()
+
+    def release_all(self):
+        """Suelta las teclas y botones que hayan quedado presionados."""
+        with self.lock:
+            for key in self.held_keys:
+                try:
+                    key_event(key, False)
+                except Exception:
+                    pass
+
+            for _, up_flag in self.held_buttons:
+                try:
+                    mouse_event(up_flag)
+                except Exception:
+                    pass
+
+            self.held_keys.clear()
+            self.held_buttons.clear()
+
+    def execute(self, e, held_keys, held_buttons):
+        kind = e.get("type")
+
+        if kind == "move":
+            move_to_recorded_position(int(e["x"]), int(e["y"]))
+
+        elif kind == "click":
+            button = e.get("button", "left")
+
+            flags = {
+                "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP)
+            }
+
+            if button in flags:
+                down, up = flags[button]
+
+                move_to_recorded_position(
+                    int(e["x"]),
+                    int(e["y"])
+                )
+
+                mouse_event(down if e.get("pressed") else up)
+
+                token = (button, up)
+
+                if e.get("pressed"):
+                    held_buttons.add(token)
+                else:
+                    held_buttons.discard(token)
+
+        elif kind == "scroll":
+            move_to_recorded_position(
+                int(e["x"]),
+                int(e["y"])
+            )
+
+            if e.get("dy"):
+                mouse_event(
+                    MOUSEEVENTF_WHEEL,
+                    data=int(e["dy"] * 120)
+                )
+
+            if e.get("dx"):
+                mouse_event(
+                    MOUSEEVENTF_HWHEEL,
+                    data=int(e["dx"] * 120)
+                )
+
+        elif kind in ("key_down", "key_up", "key_press", "key_release"):
+            down = kind in ("key_down", "key_press")
+            key = e["key"]
+
+            key_event(key, down)
+
+            if down:
+                held_keys.add(key)
+            else:
+                held_keys.discard(key)
 
     def on_failsafe_hotkey(self):
         if self.playing:
             self.emergency_stop()
-            self.status("PyFailsafe activado: reproducción detenida")
 
     def emergency_stop(self):
         self.stop.set()
+        self.release_all()
 
-        for key in self.held_keys.copy():
-            try:
-                key_event(key, False)
-            except Exception:
-                pass
+        if self.recording:
+            self.recording = False
 
-        for _, up_flag in self.held_buttons.copy():
-            try:
-                mouse_event(up_flag)
-            except Exception:
-                pass
+            for listener in (self.mouse_listener, self.key_listener):
+                if listener:
+                    listener.stop()
 
-        self.held_keys.clear()
-        self.held_buttons.clear()
-        self.status("Detenido")
+        self.status("Deteniendo...")
 
 
-class MacroEditor:
-    def __init__(self, parent, filename):
-        self.parent = parent
-        self.path = Path(filename)
-        self.events = json.loads(
-            self.path.read_text(encoding="utf-8")
+# =========================================================
+# EDITOR DE MACROS
+# =========================================================
+
+class MacroEditor(tk.Toplevel):
+
+    def __init__(self, parent, filename=None):
+        super().__init__(parent)
+
+        self.title("Editor de macros")
+        self.geometry("900x560")
+        self.minsize(750, 450)
+
+        self.events = []
+        self.path = None
+
+        self.selected = set()
+        self.undo_stack = []
+
+        self.filter_var = tk.StringVar(value="Todos")
+
+        self.create_interface()
+
+        if filename:
+            self.open_file(filename)
+
+    # ---------- INTERFAZ ----------
+
+    def create_interface(self):
+
+        top = ttk.Frame(self, padding=10)
+        top.pack(fill="x")
+
+        ttk.Button(
+            top,
+            text="Abrir JSON",
+            command=self.open_file
+        ).pack(side="left", padx=3)
+
+        ttk.Button(
+            top,
+            text="Guardar",
+            command=self.save_file
+        ).pack(side="left", padx=3)
+
+        ttk.Button(
+            top,
+            text="Guardar como",
+            command=self.save_as
+        ).pack(side="left", padx=3)
+
+        ttk.Label(
+            top,
+            text="Filtro:"
+        ).pack(side="left", padx=(20, 5))
+
+        filter_box = ttk.Combobox(
+            top,
+            textvariable=self.filter_var,
+            values=["Todos", "Movimientos", "Clics", "Teclas"],
+            state="readonly",
+            width=15
         )
 
-        self.window = tk.Toplevel(parent)
-        self.window.title("Editor de macros")
-        self.window.geometry("850x480")
-        self.window.minsize(700, 350)
+        filter_box.pack(side="left")
 
-        self.build_interface()
-        self.refresh()
+        filter_box.bind(
+            "<<ComboboxSelected>>",
+            lambda event: self.refresh()
+        )
 
-    def build_interface(self):
-        tk.Label(
-            self.window,
-            text="Editor de eventos de la macro",
-            font=("Arial", 13, "bold")
-        ).pack(pady=10)
+        table_frame = ttk.Frame(
+            self,
+            padding=(10, 0, 10, 5)
+        )
 
-        frame = tk.Frame(self.window)
-        frame.pack(fill="both", expand=True, padx=10)
+        table_frame.pack(fill="both", expand=True)
 
-        columns = ("number", "time", "type", "details")
+        columns = (
+            "check",
+            "index",
+            "time",
+            "type",
+            "x",
+            "y",
+            "detail"
+        )
 
-        self.table = ttk.Treeview(
-            frame,
+        self.tree = ttk.Treeview(
+            table_frame,
             columns=columns,
             show="headings",
             selectmode="browse"
         )
 
-        self.table.heading("number", text="#")
-        self.table.heading("time", text="Tiempo")
-        self.table.heading("type", text="Acción")
-        self.table.heading("details", text="Detalles")
+        headings = {
+            "check": "✓",
+            "index": "#",
+            "time": "Tiempo",
+            "type": "Tipo",
+            "x": "X",
+            "y": "Y",
+            "detail": "Detalle"
+        }
 
-        self.table.column("number", width=45)
-        self.table.column("time", width=100)
-        self.table.column("type", width=110)
-        self.table.column("details", width=500)
+        widths = {
+            "check": 40,
+            "index": 50,
+            "time": 100,
+            "type": 120,
+            "x": 75,
+            "y": 75,
+            "detail": 250
+        }
+
+        for column in columns:
+            self.tree.heading(
+                column,
+                text=headings[column]
+            )
+
+            self.tree.column(
+                column,
+                width=widths[column],
+                anchor="center"
+            )
 
         scrollbar = ttk.Scrollbar(
-            frame,
+            table_frame,
             orient="vertical",
-            command=self.table.yview
+            command=self.tree.yview
         )
 
-        self.table.configure(yscrollcommand=scrollbar.set)
+        self.tree.configure(
+            yscrollcommand=scrollbar.set
+        )
 
-        self.table.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
+        self.tree.pack(
+            side="left",
+            fill="both",
+            expand=True
+        )
 
-        self.table.bind(
+        scrollbar.pack(
+            side="right",
+            fill="y"
+        )
+
+        self.tree.bind(
+            "<Button-1>",
+            self.on_tree_click
+        )
+
+        self.tree.bind(
             "<Double-1>",
-            lambda event: self.edit_event()
+            self.on_double_click
         )
 
-        buttons = tk.Frame(self.window)
-        buttons.pack(fill="x", padx=10, pady=10)
+        bottom = ttk.Frame(self, padding=10)
+        bottom.pack(fill="x")
 
-        tk.Button(
-            buttons,
-            text="Editar evento",
-            command=self.edit_event
+        self.select_button = ttk.Button(
+            bottom,
+            text="Seleccionar todos",
+            command=self.toggle_select_all
+        )
+
+        self.select_button.pack(side="left", padx=3)
+
+        ttk.Button(
+            bottom,
+            text="Agregar evento",
+            command=self.add_event
         ).pack(side="left", padx=3)
 
-        tk.Button(
-            buttons,
+        ttk.Button(
+            bottom,
             text="Eliminar",
-            command=self.delete_event
+            command=self.delete_events
         ).pack(side="left", padx=3)
 
-        tk.Button(
-            buttons,
-            text="Duplicar",
-            command=self.duplicate_event
-        ).pack(side="left", padx=3)
-
-        tk.Button(
-            buttons,
-            text="- 0.1 s",
-            command=lambda: self.adjust_time(-0.1)
-        ).pack(side="left", padx=3)
-
-        tk.Button(
-            buttons,
-            text="+ 0.1 s",
-            command=lambda: self.adjust_time(0.1)
-        ).pack(side="left", padx=3)
-
-        bottom = tk.Frame(self.window)
-        bottom.pack(fill="x", padx=10, pady=5)
-
-        tk.Button(
+        ttk.Button(
             bottom,
-            text="Guardar",
-            command=self.save
-        ).pack(side="right", padx=3)
+            text="Deshacer",
+            command=self.undo_delete
+        ).pack(side="left", padx=3)
 
-        tk.Button(
+        self.status = ttk.Label(
             bottom,
-            text="Guardar como...",
-            command=self.save_as
-        ).pack(side="right", padx=3)
+            text="Sin archivo abierto"
+        )
 
-        tk.Button(
-            bottom,
-            text="Guardar y reproducir",
-            command=self.save_and_play
-        ).pack(side="right", padx=3)
+        self.status.pack(side="right", padx=5)
 
-    def details(self, event):
-        kind = event.get("type", "?")
+    # ---------- ARCHIVOS JSON ----------
 
-        if kind == "move":
-            return f"X={event.get('x')} Y={event.get('y')}"
+    def open_file(self, path=None):
 
-        if kind == "click":
-            return (
-                f"{event.get('button')} | "
-                f"Presionado={event.get('pressed')} | "
-                f"X={event.get('x')} Y={event.get('y')}"
+        if not path:
+            path = filedialog.askopenfilename(
+                title="Abrir macro",
+                filetypes=[
+                    ("Archivos JSON", "*.json"),
+                    ("Todos los archivos", "*.*")
+                ]
             )
 
-        if kind == "scroll":
-            return (
-                f"X={event.get('x')} Y={event.get('y')} | "
-                f"DX={event.get('dx')} DY={event.get('dy')}"
+        if not path:
+            return
+
+        try:
+            with open(path, "r", encoding="utf-8") as file:
+                data = json.load(file)
+
+            if not isinstance(data, list):
+                raise ValueError(
+                    "El JSON debe contener una lista de eventos."
+                )
+
+            if not all(isinstance(event, dict) for event in data):
+                raise ValueError(
+                    "Todos los eventos deben ser objetos JSON."
+                )
+
+            for event in data:
+                timestamp = float(event.get("time", 0))
+
+                if not math.isfinite(timestamp) or timestamp < 0:
+                    raise ValueError("Se encontró un tiempo no válido.")
+
+            self.events = data
+            self.sort_events()
+            self.path = path
+
+            self.selected.clear()
+            self.undo_stack.clear()
+
+            self.refresh()
+
+        except Exception as error:
+            messagebox.showerror(
+                "Error",
+                f"No se pudo abrir el archivo:\n{error}"
             )
 
-        if kind.startswith("key_"):
-            return f"Tecla={event.get('key')}"
+    def save_file(self):
+        if not self.path:
+            self.save_as()
+            return
 
-        return str(event)
+        self.write_json(self.path)
 
-    def refresh(self, selected=None):
-        for item in self.table.get_children():
-            self.table.delete(item)
+    def save_as(self):
 
-        for i, event in enumerate(self.events):
-            self.table.insert(
+        path = filedialog.asksaveasfilename(
+            title="Guardar macro",
+            defaultextension=".json",
+            filetypes=[
+                ("Archivos JSON", "*.json")
+            ]
+        )
+
+        if not path:
+            return
+
+        self.path = path
+        self.write_json(path)
+
+    def write_json(self, path):
+
+        try:
+            with open(path, "w", encoding="utf-8") as file:
+                json.dump(
+                    self.events,
+                    file,
+                    indent=2,
+                    ensure_ascii=False
+                )
+
+            self.status.config(
+                text=f"Guardado: {Path(path).name}"
+            )
+
+        except Exception as error:
+            messagebox.showerror(
+                "Error",
+                f"No se pudo guardar:\n{error}"
+            )
+
+    # ---------- ORDEN TEMPORAL ----------
+
+    def sort_events(self):
+        self.events.sort(key=lambda event: float(event.get("time", 0)))
+
+    # ---------- TABLA Y FILTROS ----------
+
+    def get_visible_indices(self):
+
+        filter_type = self.filter_var.get()
+        result = []
+
+        for index, event in enumerate(self.events):
+            event_type = event.get("type", "")
+
+            if filter_type == "Todos":
+                result.append(index)
+
+            elif filter_type == "Movimientos":
+                if event_type == "move":
+                    result.append(index)
+
+            elif filter_type == "Clics":
+                if event_type in ("click", "scroll"):
+                    result.append(index)
+
+            elif filter_type == "Teclas":
+                if event_type in ("key_down", "key_up"):
+                    result.append(index)
+
+        return result
+
+    def get_event_detail(self, event):
+
+        event_type = event.get("type", "")
+
+        if event_type == "click":
+            return (
+                f"{event.get('button', '')} "
+                f"{'presionado' if event.get('pressed') else 'liberado'}"
+            )
+
+        if event_type in ("key_down", "key_up"):
+            return event.get("key", "")
+
+        if event_type == "scroll":
+            return (
+                f"dx={event.get('dx', 0)}, "
+                f"dy={event.get('dy', 0)}"
+            )
+
+        return ""
+
+    def refresh(self):
+
+        self.tree.delete(*self.tree.get_children())
+
+        visible = self.get_visible_indices()
+
+        self.selected = {
+            index for index in self.selected
+            if 0 <= index < len(self.events)
+        }
+
+        for index in visible:
+            event = self.events[index]
+
+            check = "☑" if index in self.selected else "☐"
+
+            self.tree.insert(
                 "",
                 "end",
-                iid=str(i),
+                iid=str(index),
                 values=(
-                    i + 1,
-                    f"{float(event.get('time', 0)):.4f}",
-                    event.get("type", "?"),
-                    self.details(event)
+                    check,
+                    index,
+                    event.get("time", ""),
+                    event.get("type", ""),
+                    event.get("x", ""),
+                    event.get("y", ""),
+                    self.get_event_detail(event)
                 )
             )
 
-        if selected is not None and 0 <= selected < len(self.events):
-            self.table.selection_set(str(selected))
-            self.table.see(str(selected))
+        self.update_select_button()
 
-    def selected(self):
-        selection = self.table.selection()
-        return int(selection[0]) if selection else None
+        self.status.config(
+            text=f"{len(self.events)} eventos"
+        )
 
-    def edit_event(self):
-        index = self.selected()
+    # ---------- SELECCIÓN ----------
 
-        if index is None:
-            messagebox.showinfo("Editor", "Selecciona un evento.")
+    def on_tree_click(self, event):
+
+        region = self.tree.identify_region(event.x, event.y)
+        column = self.tree.identify_column(event.x)
+        item = self.tree.identify_row(event.y)
+
+        if not item:
+            return
+
+        if region == "cell" and column == "#1":
+            index = int(item)
+
+            if index in self.selected:
+                self.selected.remove(index)
+            else:
+                self.selected.add(index)
+
+            self.refresh()
+            return "break"
+
+    def toggle_select_all(self):
+
+        visible = self.get_visible_indices()
+
+        if not visible:
+            return
+
+        all_selected = all(
+            index in self.selected
+            for index in visible
+        )
+
+        if all_selected:
+            for index in visible:
+                self.selected.discard(index)
+        else:
+            self.selected.update(visible)
+
+        self.refresh()
+
+    def update_select_button(self):
+
+        visible = self.get_visible_indices()
+
+        all_selected = (
+            bool(visible)
+            and all(index in self.selected for index in visible)
+        )
+
+        self.select_button.config(
+            text=(
+                "Deseleccionar todos"
+                if all_selected
+                else "Seleccionar todos"
+            )
+        )
+
+    # ---------- AGREGAR EVENTOS ----------
+
+    def add_event(self):
+
+        dialog = tk.Toplevel(self)
+        dialog.title("Agregar evento")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        dialog.grab_set()
+
+        event_type = tk.StringVar(value="move")
+        event_time = tk.StringVar(value="0")
+        x_var = tk.StringVar(value="0")
+        y_var = tk.StringVar(value="0")
+        button_var = tk.StringVar(value="left")
+        key_var = tk.StringVar(value="")
+        pressed_var = tk.StringVar(value="true")
+        dx_var = tk.StringVar(value="0")
+        dy_var = tk.StringVar(value="0")
+
+        fields = [
+            ("Tipo", event_type),
+            ("Tiempo (segundos)", event_time),
+            ("Coordenada X", x_var),
+            ("Coordenada Y", y_var),
+            ("Botón (left/right/middle)", button_var),
+            ("Tecla", key_var),
+            ("Presionado (true/false)", pressed_var),
+            ("Scroll dx", dx_var),
+            ("Scroll dy", dy_var),
+        ]
+
+        for row, (label, variable) in enumerate(fields):
+
+            ttk.Label(
+                dialog,
+                text=label
+            ).grid(row=row, column=0, padx=10, pady=5, sticky="w")
+
+            if label == "Tipo":
+                widget = ttk.Combobox(
+                    dialog,
+                    textvariable=variable,
+                    values=["move", "click", "scroll", "key_down", "key_up"],
+                    state="readonly",
+                    width=22
+                )
+            else:
+                widget = ttk.Entry(
+                    dialog,
+                    textvariable=variable,
+                    width=25
+                )
+
+            widget.grid(row=row, column=1, padx=10, pady=5)
+
+        def save_event():
+
+            try:
+                kind = event_type.get()
+                timestamp = float(event_time.get())
+
+                if not math.isfinite(timestamp) or timestamp < 0:
+                    raise ValueError("El tiempo debe ser un número positivo.")
+
+                if kind in ("move", "click", "scroll"):
+                    x = int(x_var.get())
+                    y = int(y_var.get())
+
+                if kind == "move":
+                    new_event = {
+                        "type": "move",
+                        "time": timestamp,
+                        "x": x,
+                        "y": y
+                    }
+
+                elif kind == "click":
+                    button = button_var.get().lower()
+
+                    if button not in ("left", "right", "middle"):
+                        raise ValueError("Botón no válido.")
+
+                    pressed = pressed_var.get().lower()
+
+                    if pressed not in ("true", "false"):
+                        raise ValueError("Presionado debe ser true o false.")
+
+                    new_event = {
+                        "type": "click",
+                        "time": timestamp,
+                        "x": x,
+                        "y": y,
+                        "button": button,
+                        "pressed": pressed == "true"
+                    }
+
+                elif kind == "scroll":
+                    new_event = {
+                        "type": "scroll",
+                        "time": timestamp,
+                        "x": x,
+                        "y": y,
+                        "dx": int(dx_var.get()),
+                        "dy": int(dy_var.get())
+                    }
+
+                else:
+                    key = key_var.get().strip()
+
+                    if not key:
+                        raise ValueError("Debes introducir una tecla.")
+
+                    new_event = {
+                        "type": kind,
+                        "time": timestamp,
+                        "key": key
+                    }
+
+                # Insertar respetando el orden temporal.
+                index = next(
+                    (
+                        i for i, event in enumerate(self.events)
+                        if float(event.get("time", 0)) > timestamp
+                    ),
+                    len(self.events)
+                )
+
+                self.events.insert(index, new_event)
+
+                self.selected.clear()
+                self.refresh()
+                dialog.destroy()
+
+            except ValueError as error:
+                messagebox.showerror(
+                    "Datos incorrectos",
+                    str(error),
+                    parent=dialog
+                )
+
+        ttk.Button(
+            dialog,
+            text="Agregar",
+            command=save_event
+        ).grid(
+            row=len(fields),
+            column=0,
+            columnspan=2,
+            pady=15
+        )
+
+    # ---------- ELIMINAR Y DESHACER ----------
+
+    def delete_events(self):
+
+        if self.selected:
+            indices = sorted(self.selected)
+
+        else:
+            current = self.tree.selection()
+
+            if not current:
+                messagebox.showinfo(
+                    "Eliminar",
+                    "Selecciona un evento o marca varias casillas."
+                )
+                return
+
+            indices = [int(current[0])]
+
+        indices = [
+            index for index in indices
+            if 0 <= index < len(self.events)
+        ]
+
+        if not indices:
+            return
+
+        deleted = [
+            (index, self.events[index].copy())
+            for index in indices
+        ]
+
+        self.undo_stack.append(deleted)
+
+        for index in reversed(indices):
+            del self.events[index]
+
+        self.selected.clear()
+        self.refresh()
+
+    def undo_delete(self):
+
+        if not self.undo_stack:
+            return
+
+        deleted = self.undo_stack.pop()
+
+        for index, event in sorted(
+            deleted,
+            key=lambda item: item[0]
+        ):
+            self.events.insert(index, event)
+
+        self.sort_events()
+        self.selected.clear()
+        self.refresh()
+
+    # ---------- EDICIÓN DE EVENTOS ----------
+
+    def on_double_click(self, event):
+
+        item = self.tree.identify_row(event.y)
+
+        if not item:
+            return
+
+        self.edit_event(int(item))
+
+    def edit_event(self, index):
+
+        if not 0 <= index < len(self.events):
             return
 
         event = self.events[index]
 
-        dialog = tk.Toplevel(self.window)
+        dialog = tk.Toplevel(self)
         dialog.title("Editar evento")
-        dialog.transient(self.window)
-        dialog.grab_set()
+        dialog.geometry("390x430")
         dialog.resizable(False, False)
+        dialog.transient(self)
+        dialog.grab_set()
 
-        fields = ["time"]
+        fields = {}
 
-        if event["type"] in ("move", "click", "scroll"):
-            fields += ["x", "y"]
+        def add_field(label, key, row):
 
-        if event["type"] == "click":
-            fields += ["button", "pressed"]
-
-        if event["type"] == "scroll":
-            fields += ["dx", "dy"]
-
-        if event["type"].startswith("key_"):
-            fields += ["key"]
-
-        variables = {}
-
-        for row, field in enumerate(fields):
-            tk.Label(
+            ttk.Label(
                 dialog,
-                text=field
-            ).grid(row=row, column=0, padx=10, pady=5)
+                text=label
+            ).grid(
+                row=row,
+                column=0,
+                padx=10,
+                pady=5,
+                sticky="w"
+            )
 
-            value = event.get(field, "")
+            variable = tk.StringVar(
+                value=str(event.get(key, ""))
+            )
 
-            if isinstance(value, bool):
-                value = str(value).lower()
-
-            var = tk.StringVar(value=str(value))
-            variables[field] = var
-
-            tk.Entry(
+            entry = ttk.Entry(
                 dialog,
-                textvariable=var,
-                width=30
-            ).grid(row=row, column=1, padx=10, pady=5)
+                textvariable=variable,
+                width=28
+            )
 
-        def apply():
-            updated = dict(event)
+            entry.grid(
+                row=row,
+                column=1,
+                padx=10,
+                pady=5
+            )
+
+            fields[key] = variable
+
+        add_field("Tipo", "type", 0)
+        add_field("Tiempo", "time", 1)
+
+        if "x" in event:
+            add_field("X", "x", 2)
+
+        if "y" in event:
+            add_field("Y", "y", 3)
+
+        if "button" in event:
+            add_field("Botón", "button", 4)
+
+        if "key" in event:
+            add_field("Tecla", "key", 5)
+
+        if "pressed" in event:
+            add_field("Presionado", "pressed", 6)
+
+        # ---------- CAPTURA DE COORDENADAS ----------
+
+        capture_listener = None
+        capture_active = True
+        capture_queue = Queue()
+
+        if "x" in event and "y" in event:
+
+            ttk.Separator(
+                dialog,
+                orient="horizontal"
+            ).grid(
+                row=7,
+                column=0,
+                columnspan=2,
+                sticky="ew",
+                padx=10,
+                pady=10
+            )
+
+            ttk.Label(
+                dialog,
+                text="Posición actual del cursor:"
+            ).grid(
+                row=8,
+                column=0,
+                columnspan=2
+            )
+
+            position_label = ttk.Label(
+                dialog,
+                text="X: 0   Y: 0"
+            )
+
+            position_label.grid(
+                row=9,
+                column=0,
+                columnspan=2,
+                pady=5
+            )
+
+            position_controller = mouse.Controller()
+
+            def update_position():
+
+                if not capture_active:
+                    return
+
+                try:
+                    x, y = position_controller.position
+
+                    position_label.config(
+                        text=f"X: {x}   Y: {y}"
+                    )
+
+                except Exception:
+                    pass
+
+                dialog.after(50, update_position)
+
+            def capture_click():
+
+                nonlocal capture_listener
+
+                if capture_listener is not None:
+                    capture_listener.stop()
+
+                capture_button.config(
+                    text="Esperando clic...",
+                    state="disabled"
+                )
+
+                with capture_queue.mutex:
+                    capture_queue.queue.clear()
+
+                def on_click(x, y, button, pressed):
+
+                    if pressed:
+                        capture_queue.put((
+                            int(x),
+                            int(y)
+                        ))
+                        return False
+
+                capture_listener = mouse.Listener(
+                    on_click=on_click
+                )
+
+                capture_listener.start()
+                check_capture()
+
+            def check_capture():
+
+                if not capture_active:
+                    return
+
+                try:
+                    x, y = capture_queue.get_nowait()
+
+                    fields["x"].set(str(x))
+                    fields["y"].set(str(y))
+
+                    capture_button.config(
+                        text="Capturar posición",
+                        state="normal"
+                    )
+
+                except Empty:
+                    dialog.after(30, check_capture)
+
+            capture_button = ttk.Button(
+                dialog,
+                text="Capturar posición",
+                command=capture_click
+            )
+
+            capture_button.grid(
+                row=10,
+                column=0,
+                columnspan=2,
+                pady=10
+            )
+
+            update_position()
+
+        # ---------- CIERRE DEL DIÁLOGO ----------
+
+        def close_dialog():
+
+            nonlocal capture_active, capture_listener
+
+            capture_active = False
+
+            if capture_listener is not None:
+                capture_listener.stop()
+                capture_listener = None
+
+            dialog.destroy()
+
+        dialog.protocol(
+            "WM_DELETE_WINDOW",
+            close_dialog
+        )
+
+        # ---------- APLICAR CAMBIOS ----------
+
+        def apply_changes():
 
             try:
-                for field, var in variables.items():
-                    value = var.get().strip()
+                updated = dict(event)
 
-                    if field == "time":
-                        value = float(value)
-                        if value < 0:
-                            raise ValueError(
-                                "El tiempo no puede ser negativo.")
+                for key, variable in fields.items():
+                    value = variable.get().strip()
 
-                    elif field in ("x", "y", "dx", "dy"):
+                    if key in ("x", "y"):
                         value = int(value)
 
-                    elif field == "pressed":
-                        if value.lower() not in ("true", "false"):
-                            raise ValueError("Usa true o false.")
-                        value = value.lower() == "true"
+                    elif key == "time":
+                        value = float(value)
 
-                    elif field == "button":
-                        value = value.lower()
-                        if value not in ("left", "right", "middle"):
-                            raise ValueError("Botón no válido.")
+                        if not math.isfinite(value) or value < 0:
+                            raise ValueError("Tiempo no válido.")
 
-                    elif field == "key":
-                        if not value:
-                            raise ValueError("La tecla no puede estar vacía.")
+                    elif key == "pressed":
+                        value = value.lower() in (
+                            "true",
+                            "1",
+                            "yes",
+                            "si",
+                            "sí"
+                        )
 
-                    updated[field] = value
+                    updated[key] = value
 
-            except Exception as exc:
-                messagebox.showerror("Error", str(exc), parent=dialog)
-                return
+                self.events[index] = updated
+                self.sort_events()
 
-            self.events[index] = updated
-            self.sort_events()
-            dialog.destroy()
-            self.refresh()
+                self.refresh()
+                close_dialog()
 
-        tk.Button(
+            except ValueError:
+                messagebox.showerror(
+                    "Error",
+                    "Comprueba que las coordenadas y el tiempo sean números.",
+                    parent=dialog
+                )
+
+        ttk.Button(
             dialog,
-            text="Aplicar cambios",
-            command=apply
-        ).grid(row=len(fields), column=0, columnspan=2, pady=10)
-
-    def sort_events(self):
-        self.events = [
-            event for _, event in sorted(
-                enumerate(self.events),
-                key=lambda pair: (
-                    float(pair[1].get("time", 0)),
-                    pair[0]
-                )
-            )
-        ]
-
-    def delete_event(self):
-        index = self.selected()
-
-        if index is None:
-            return
-
-        if messagebox.askyesno(
-            "Eliminar",
-            "¿Quieres eliminar este evento?"
-        ):
-            del self.events[index]
-            self.refresh()
-
-    def duplicate_event(self):
-        index = self.selected()
-
-        if index is None:
-            return
-
-        duplicate = dict(self.events[index])
-        duplicate["time"] = float(
-            duplicate.get("time", 0)
-        ) + 0.05
-
-        self.events.insert(index + 1, duplicate)
-        self.sort_events()
-        self.refresh()
-
-    def adjust_time(self, amount):
-        index = self.selected()
-
-        if index is None:
-            return
-
-        event = dict(self.events[index])
-
-        event["time"] = max(
-            0,
-            float(event.get("time", 0)) + amount
+            text="Aplicar",
+            command=apply_changes
+        ).grid(
+            row=11,
+            column=0,
+            columnspan=2,
+            pady=15
         )
 
-        self.events[index] = event
-        self.sort_events()
-        self.refresh()
 
-    def save(self):
-        try:
-            self.sort_events()
-
-            self.path.write_text(
-                json.dumps(
-                    self.events,
-                    indent=2,
-                    ensure_ascii=False
-                ),
-                encoding="utf-8"
-            )
-
-            return True
-
-        except Exception as exc:
-            messagebox.showerror(
-                "Error al guardar",
-                str(exc)
-            )
-            return False
-
-    def save_as(self):
-        filename = filedialog.asksaveasfilename(
-            parent=self.window,
-            defaultextension=".json",
-            filetypes=[("Macros JSON", "*.json")]
-        )
-
-        if filename:
-            old_path = self.path
-            self.path = Path(filename)
-
-            if self.save():
-                self.window.title(
-                    f"Editor de macros - {self.path.name}"
-                )
-            else:
-                self.path = old_path
-
-    def save_and_play(self):
-        if self.save():
-            self.parent.recorder.play(str(self.path))
-
+# =========================================================
+# VENTANA PRINCIPAL
+# =========================================================
 
 class App:
+
     def __init__(self, root):
+
         self.root = root
 
         root.title("Macro Recorder - Windows")
-        root.geometry("450x400")
-        root.minsize(450, 400)
+        root.minsize(450, 420)
 
         self.label = tk.StringVar(value="Listo")
-        self.recorder = MacroRecorder(self.set_status)
+        self.recorder = MacroRecorder(
+            self.set_status,
+            self.restore_window
+        )
 
         tk.Label(
             root,
             textvariable=self.label,
-            wraplength=390
-        ).pack(pady=12)
+            wraplength=350
+        ).pack(pady=18)
 
         tk.Button(
             root,
             text="Iniciar grabación (F1)",
             command=self.recorder.start_recording
-        ).pack(fill="x", padx=25, pady=4)
+        ).pack(fill="x", padx=25, pady=3)
 
         tk.Button(
             root,
             text="Detener grabación (F2)",
             command=self.recorder.stop_recording
-        ).pack(fill="x", padx=25, pady=4)
-
-        tk.Button(
-            root,
-            text="Editar última grabación",
-            command=self.edit_last
-        ).pack(fill="x", padx=25, pady=4)
-
-        tk.Button(
-            root,
-            text="Abrir macro para editar",
-            command=self.open_editor
-        ).pack(fill="x", padx=25, pady=4)
+        ).pack(fill="x", padx=25, pady=3)
 
         tk.Button(
             root,
             text="Reproducir macro",
             command=self.open_macro
-        ).pack(fill="x", padx=25, pady=4)
+        ).pack(fill="x", padx=25, pady=3)
+
+        tk.Button(
+            root,
+            text="Detener reproducción",
+            command=self.recorder.emergency_stop
+        ).pack(fill="x", padx=25, pady=3)
+
+        tk.Button(
+            root,
+            text="Editor de macros",
+            command=self.open_editor
+        ).pack(fill="x", padx=25, pady=3)
 
         # Controles de repetición
         repeat_frame = tk.Frame(root)
         repeat_frame.pack(fill="x", padx=25, pady=5)
 
-        tk.Label(
-            repeat_frame,
-            text="Repeticiones:"
-        ).pack(side="left")
+        tk.Label(repeat_frame, text="Repeticiones:").pack(side="left")
 
         self.repeat_var = tk.IntVar(value=1)
 
@@ -856,8 +1546,35 @@ class App:
             )
         ).pack(side="left")
 
+        # Control de velocidad
+        speed_frame = tk.Frame(root)
+        speed_frame.pack(fill="x", padx=25, pady=5)
+
+        tk.Label(speed_frame, text="Velocidad:").pack(side="left")
+
+        self.speed_var = tk.StringVar(value="1.0")
+
+        ttk.Combobox(
+            speed_frame,
+            textvariable=self.speed_var,
+            values=[
+                "0.5", "0.75", "1.0", "1.25",
+                "1.5", "2.0", "3.0", "4.0"
+            ],
+            state="readonly",
+            width=8
+        ).pack(side="left", padx=8)
+
+        tk.Label(speed_frame, text="x").pack(side="left")
+
+        tk.Label(
+            root,
+            text="Detener reproducción: Ctrl + Alt + Esc"
+        ).pack(pady=5)
+
+        # F1 funciona aunque la ventana no tenga el foco.
         self.hotkey_listener = keyboard.GlobalHotKeys({
-            '<f1>': lambda: self.root.after(
+            "<f1>": lambda: self.root.after(
                 0, self.recorder.start_recording
             )
         })
@@ -865,74 +1582,94 @@ class App:
 
         root.bind(
             "<F2>",
-            lambda event: self.recorder.stop_recording()
+            lambda _: self.recorder.stop_recording()
         )
 
-        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.protocol(
+            "WM_DELETE_WINDOW",
+            self.close
+        )
 
     def set_status(self, message):
         self.root.after(0, self.label.set, message)
 
-    def edit_last(self):
-        path = self.recorder.last_saved_path
+    def open_macro(self):
 
-        if not path or not Path(path).exists():
-            messagebox.showinfo(
-                "Editor",
-                "Primero debes realizar una grabación."
-            )
+        path = filedialog.askopenfilename(
+            filetypes=[
+                ("Macros", "macro_*.json"),
+                ("JSON", "*.json")
+            ]
+        )
+
+        if not path:
             return
 
-        MacroEditor(self.root, path)
+        try:
+            repetitions = 0
+
+            if not self.infinite_var.get():
+                repetitions = int(self.repeat_var.get())
+
+                if repetitions < 1:
+                    raise ValueError("Las repeticiones deben ser positivas.")
+
+            speed = float(self.speed_var.get())
+
+            events = json.loads(Path(path).read_text(encoding="utf-8"))
+
+            if not isinstance(events, list) or not events:
+                raise ValueError(
+                    "El archivo no contiene una lista válida de eventos."
+                )
+
+        except (ValueError, OSError, tk.TclError) as exc:
+            messagebox.showerror("Error", str(exc))
+            return
+
+        if self.recorder.playing or self.recorder.recording:
+            return
+
+        # Se minimiza con iconify() y NO con withdraw(): withdraw() quita el
+        # icono de la barra de tareas y los demás iconos cambian de posición.
+        self.root.iconify()
+
+        def start():
+            if not self.recorder.play(path, repetitions, speed):
+                self.restore_window()
+
+        self.root.after(300, start)
+
+    def restore_window(self):
+        def restore():
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+
+        self.root.after(0, restore)
 
     def open_editor(self):
-        path = filedialog.askopenfilename(
-            filetypes=[("Macros JSON", "*.json")]
-        )
-
-        if path:
-            try:
-                MacroEditor(self.root, path)
-            except Exception as exc:
-                messagebox.showerror("Error al abrir macro", str(exc))
-
-    def open_macro(self):
-        path = filedialog.askopenfilename(
-            filetypes=[("Macros JSON", "*.json")]
-        )
-
-        if path:
-            try:
-                repetitions = (
-                    0 if self.infinite_var.get()
-                    else self.repeat_var.get()
-                )
-
-                repetitions = int(repetitions)
-
-                if repetitions < 1 and repetitions != 0:
-                    raise ValueError(
-                        "El número de repeticiones debe ser positivo."
-                    )
-
-                self.root.state("iconic")
-                self.root.update_idletasks()
-
-                self.root.after(
-                    300,
-                    lambda: self.recorder.play(path, repetitions)
-                )
-
-            except ValueError as exc:
-                messagebox.showerror("Error", str(exc))
+        MacroEditor(self.root)
 
     def close(self):
         self.hotkey_listener.stop()
-        self.recorder.emergency_stop()
         self.recorder.failsafe_listener.stop()
+        self.recorder.on_finish = None
+        self.recorder.emergency_stop()
         self.root.destroy()
 
 
+# =========================================================
+# INICIO
+# =========================================================
 
 if __name__ == "__main__":
-    App(tk.Tk()).root.mainloop()
+
+    if __import__("os").name != "nt":
+        raise SystemExit(
+            "Este programa está diseñado exclusivamente para Windows."
+        )
+
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
