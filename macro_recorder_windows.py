@@ -1508,12 +1508,6 @@ class App:
 
         tk.Button(
             root,
-            text="Detener reproducción",
-            command=self.recorder.emergency_stop
-        ).pack(fill="x", padx=25, pady=3)
-
-        tk.Button(
-            root,
             text="Editor de macros",
             command=self.open_editor
         ).pack(fill="x", padx=25, pady=3)
